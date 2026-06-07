@@ -46,6 +46,52 @@ DEFAULT_GREETING = (
 )
 
 
+def build_personal_greeting(phone_number: str) -> str:
+    """Snappy, returning-caller-aware greeting for the low-latency pipeline.
+
+    Reuses the persistent caller memory (caller_memory.json) but, unlike
+    caller_memory.generate_greeting, never warns that the bot is "slow to
+    respond" — this pipeline is fast. Falls back to DEFAULT_GREETING for
+    unknown / first-time callers.
+    """
+    if not phone_number or phone_number == "unknown":
+        return DEFAULT_GREETING
+    try:
+        import random
+        from caller_memory import get_caller_info, get_time_since_last_call
+    except Exception:
+        return DEFAULT_GREETING
+
+    caller = get_caller_info(phone_number)
+    if not caller:
+        return DEFAULT_GREETING
+
+    time_since = get_time_since_last_call(phone_number)
+    topics = caller.get("topics_discussed", []) or []
+    topic_hook = f" Last time we got into {topics[-1]} — still chewing on that?" if topics else ""
+
+    if time_since == "just a few minutes":
+        lines = ["Oh, you're back already! Forget something?",
+                 "That was fast — what's up?",
+                 "Hey again! What did we miss?"]
+    elif time_since and "minutes" in time_since:
+        lines = [f"Back after {time_since}! What's on your mind?",
+                 f"Hey again — {time_since} later. What are we dreaming up?"]
+    elif time_since and "hours" in time_since:
+        lines = [f"Hey! {time_since} later — back for more creative chaos?",
+                 "Welcome back! What's cooking?"]
+    elif time_since in ("earlier today", "yesterday"):
+        lines = [f"Hey! Back {time_since}. How'd those ideas turn out?",
+                 f"Welcome back — {time_since} already. What's new?"]
+    elif time_since and ("days" in time_since or "weeks" in time_since or "month" in time_since):
+        lines = [f"Whoa, it's been {time_since}! Welcome back. What's been happening?",
+                 f"{time_since.capitalize()} — good to hear from you again. What's new?"]
+    else:
+        lines = ["Hey, welcome back! This is Synthetic Jason. What are we making today?"]
+
+    return random.choice(lines) + topic_hook
+
+
 # ---------------------------------------------------------------------------
 # Latency tracking
 # ---------------------------------------------------------------------------
