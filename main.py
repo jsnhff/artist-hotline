@@ -54,10 +54,12 @@ class Config:
 
     # Feature Flags
     USE_REALTIME_API: bool = os.getenv("USE_REALTIME_API", "false").lower() == "true"
-    
-    # Feature Flags
     USE_STREAMING: bool = os.getenv("USE_STREAMING", "false").lower() == "true"
     USE_COQUI_TEST: bool = os.getenv("USE_COQUI_TEST", "false").lower() == "true"
+
+    # Realtime API (hybrid: OpenAI Realtime brain/ears + ElevenLabs cloned voice)
+    REALTIME_MODEL: str = os.getenv("REALTIME_MODEL", "gpt-realtime")
+    OPENAI_TRANSCRIBE_MODEL: str = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 
 config = Config()
 
@@ -816,6 +818,10 @@ async def get_ai_response(user_input: str, caller_context: str = "") -> str:
 
 @app.api_route("/voice", methods=["GET", "POST"])
 async def handle_call(request: Request):
+    # Route to OpenAI Realtime hybrid (ChatGPT-style turn-taking + cloned voice)
+    if config.USE_REALTIME_API:
+        logger.info("⚡ Using OpenAI Realtime hybrid (text-out) + ElevenLabs cloned voice")
+        return await realtime_voice_handler(request)
     # Route to Coqui test system if enabled
     if config.USE_COQUI_TEST:
         logger.info("🧪 Using Coqui TTS test system")
