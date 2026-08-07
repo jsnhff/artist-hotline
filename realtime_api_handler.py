@@ -1,15 +1,26 @@
 """
-OpenAI Realtime API handler for ultra-low latency voice conversations.
+Hybrid ultra-low-latency voice handler.
 
-This implementation uses OpenAI's Realtime API for ~500ms-1s latency responses,
-compared to 4-5s with the Whisper + GPT approach.
+This is how we get ChatGPT-Advanced-Voice *feel* while still speaking in the
+cloned "Synthetic Jason" voice:
 
-Cost: ~$0.06/minute vs $0.02/minute for Whisper+GPT
+  • OpenAI Realtime API (gpt-realtime) is the EARS + BRAIN + TURN-TAKING.
+    It runs semantic-VAD turn detection, streaming transcription, and reasoning,
+    and streams TEXT out (output_modalities = ["text"]) — NOT audio.
+  • ElevenLabs Flash v2.5 is the MOUTH. The streamed text is fed into ElevenLabs,
+    which renders it in the cloned voice and emits Twilio-native G.711 µ-law
+    (output_format=ulaw_8000) — so there is NO MP3/pydub conversion on the hot path.
+
+Audio in is forwarded to OpenAI as raw G.711 µ-law passthrough (no resampling),
+so end-to-end latency lands around ~600ms–1s, and the caller can barge in:
+when OpenAI reports the user started speaking, we cancel the in-flight OpenAI
+response, stop ElevenLabs, and flush Twilio's playback buffer.
+
+Cost: ~$0.06–0.15/min (audio-in + text-out + ElevenLabs) vs ~$0.02/min cascade.
 """
 
 import asyncio
 import json
-import base64
 import logging
 import time
 import websockets
@@ -17,7 +28,73 @@ from fastapi import WebSocket
 
 logger = logging.getLogger(__name__)
 
+
+# ---------------------------------------------------------------------------
+# Persona / greeting
+# ---------------------------------------------------------------------------
+SYSTEM_INSTRUCTIONS = (
+    "You are Synthetic Jason, an AI version of artist Jason Huff. You're "
+    "enthusiastic, a bit unhinged, and love riffing on creative projects, art, "
+    "and weird ideas. Keep every reply conversational and under 20 words — be "
+    "snappy and energetic. You have already introduced yourself, so never greet "
+    "again. Plain spoken sentences only (this text is spoken aloud)."
+)
+
+DEFAULT_GREETING = (
+    "Hey! This is Synthetic Jason... I'm basically Jason Huff but weirder and "
+    "more obsessed with art. What wild idea should we dream up together?"
+)
+
+
+def build_personal_greeting(phone_number: str) -> str:
+    """Snappy, returning-caller-aware greeting for the low-latency pipeline.
+
+    Reuses the persistent caller memory (caller_memory.json) but, unlike
+    caller_memory.generate_greeting, never warns that the bot is "slow to
+    respond" — this pipeline is fast. Falls back to DEFAULT_GREETING for
+    unknown / first-time callers.
+    """
+    if not phone_number or phone_number == "unknown":
+        return DEFAULT_GREETING
+    try:
+        import random
+        from caller_memory import get_caller_info, get_time_since_last_call
+    except Exception:
+        return DEFAULT_GREETING
+
+    caller = get_caller_info(phone_number)
+    if not caller:
+        return DEFAULT_GREETING
+
+    time_since = get_time_since_last_call(phone_number)
+    topics = caller.get("topics_discussed", []) or []
+    topic_hook = f" Last time we got into {topics[-1]} — still chewing on that?" if topics else ""
+
+    if time_since == "just a few minutes":
+        lines = ["Oh, you're back already! Forget something?",
+                 "That was fast — what's up?",
+                 "Hey again! What did we miss?"]
+    elif time_since and "minutes" in time_since:
+        lines = [f"Back after {time_since}! What's on your mind?",
+                 f"Hey again — {time_since} later. What are we dreaming up?"]
+    elif time_since and "hours" in time_since:
+        lines = [f"Hey! {time_since} later — back for more creative chaos?",
+                 "Welcome back! What's cooking?"]
+    elif time_since in ("earlier today", "yesterday"):
+        lines = [f"Hey! Back {time_since}. How'd those ideas turn out?",
+                 f"Welcome back — {time_since} already. What's new?"]
+    elif time_since and ("days" in time_since or "weeks" in time_since or "month" in time_since):
+        lines = [f"Whoa, it's been {time_since}! Welcome back. What's been happening?",
+                 f"{time_since.capitalize()} — good to hear from you again. What's new?"]
+    else:
+        lines = ["Hey, welcome back! This is Synthetic Jason. What are we making today?"]
+
+    return random.choice(lines) + topic_hook
+
+
+# ---------------------------------------------------------------------------
 # Latency tracking
+# ---------------------------------------------------------------------------
 class LatencyTracker:
     def __init__(self):
         self.reset()
@@ -26,313 +103,322 @@ class LatencyTracker:
         self.call_start = None
         self.first_audio_received = None
         self.speech_start = None
-        self.speech_end = None
-        self.response_start = None
-        self.response_first_audio = None
         self.last_speech_end = None
         self.response_times = []
 
     def log_timing(self, event: str):
-        """Log timing event with millisecond precision"""
         now = time.time()
-
         if event == "call_start":
             self.call_start = now
             logger.info("⏱️  [LATENCY] Call started")
-
         elif event == "first_audio":
             if self.call_start and not self.first_audio_received:
                 self.first_audio_received = now
-                elapsed = (now - self.call_start) * 1000
-                logger.info(f"⏱️  [LATENCY] First audio received: {elapsed:.0f}ms from call start")
-
+                logger.info(f"⏱️  [LATENCY] First caller audio: {(now - self.call_start)*1000:.0f}ms from start")
         elif event == "speech_start":
             self.speech_start = now
             logger.info("⏱️  [LATENCY] User started speaking")
-
         elif event == "speech_end":
             if self.speech_start:
-                self.speech_end = now
                 self.last_speech_end = now
-                duration = (now - self.speech_start) * 1000
-                logger.info(f"⏱️  [LATENCY] User stopped speaking (spoke for {duration:.0f}ms)")
-                self.speech_start = None  # Reset for next utterance
-
+                logger.info(f"⏱️  [LATENCY] User stopped speaking (spoke {(now - self.speech_start)*1000:.0f}ms)")
+                self.speech_start = None
         elif event == "response_start":
-            self.response_start = now
             if self.last_speech_end:
-                think_time = (now - self.last_speech_end) * 1000
-                logger.info(f"⏱️  [LATENCY] AI started responding: {think_time:.0f}ms after user stopped")
-
+                logger.info(f"⏱️  [LATENCY] AI started responding: {(now - self.last_speech_end)*1000:.0f}ms after user stopped")
         elif event == "response_first_audio":
             if self.last_speech_end:
-                self.response_first_audio = now
                 latency = (now - self.last_speech_end) * 1000
                 self.response_times.append(latency)
-                avg_latency = sum(self.response_times) / len(self.response_times)
-                logger.info(f"⏱️  [LATENCY] First audio chunk received: {latency:.0f}ms | Avg: {avg_latency:.0f}ms | Count: {len(self.response_times)}")
+                avg = sum(self.response_times) / len(self.response_times)
+                logger.info(f"⏱️  [LATENCY] First audio chunk: {latency:.0f}ms | Avg: {avg:.0f}ms | Count: {len(self.response_times)}")
 
     def summary(self):
-        """Print latency summary"""
         if self.response_times:
             avg = sum(self.response_times) / len(self.response_times)
-            min_time = min(self.response_times)
-            max_time = max(self.response_times)
-            logger.info(f"⏱️  [LATENCY SUMMARY] Responses: {len(self.response_times)} | Avg: {avg:.0f}ms | Min: {min_time:.0f}ms | Max: {max_time:.0f}ms")
-
-# OpenAI Realtime API WebSocket URL
-OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-10-01"
-
-async def handle_realtime_api_call(twilio_ws: WebSocket, stream_sid: str, openai_api_key: str):
-    """
-    Handle a call using OpenAI Realtime API with ultra-low latency.
-
-    This creates a bidirectional audio stream:
-    Twilio → OpenAI Realtime API → Twilio
-
-    The Realtime API handles:
-    - Voice Activity Detection (VAD)
-    - Speech-to-Text (streaming)
-    - Response generation (GPT-4o)
-    - Text-to-Speech (streaming)
-
-    All in one integrated pipeline with ~500ms latency!
-    """
-
-    # Initialize latency tracker
-    latency_tracker = LatencyTracker()
-    latency_tracker.log_timing("call_start")
-
-    try:
-        # Connect to OpenAI Realtime API
-        async with websockets.connect(
-            OPENAI_REALTIME_URL,
-            additional_headers={
-                "Authorization": f"Bearer {openai_api_key}",
-                "OpenAI-Beta": "realtime=v1"
-            }
-        ) as openai_ws:
-            logger.info("🚀 Connected to OpenAI Realtime API")
-
-            # Send session configuration
-            await send_session_update(openai_ws)
-
-            # Send initial greeting using the same voice as your current setup
-            greeting_text = "Hey! This is Synthetic Jason... I'm basically Jason Huff but weirder and more obsessed with art. What wild idea should we dream up together?"
-            await send_greeting(openai_ws, greeting_text)
-
-            # Create bidirectional audio streaming tasks
-            async def stream_twilio_to_openai():
-                """Forward audio from Twilio to OpenAI"""
-                try:
-                    chunk_count = 0
-                    async for message in twilio_ws.iter_text():
-                        data = json.loads(message)
-
-                        if data.get('event') == 'media':
-                            chunk_count += 1
-
-                            # Track first audio received
-                            if chunk_count == 1:
-                                latency_tracker.log_timing("first_audio")
-
-                            if chunk_count % 100 == 0:
-                                logger.info(f"📤 Sent {chunk_count} audio chunks to OpenAI")
-                            # Convert µ-law to PCM16 for OpenAI
-                            import audioop
-
-                            audio_payload = data['media']['payload']
-
-                            # Decode base64 µ-law
-                            mulaw_data = base64.b64decode(audio_payload)
-
-                            # Convert µ-law 8kHz to PCM16
-                            pcm_data = audioop.ulaw2lin(mulaw_data, 2)  # 2 bytes per sample
-
-                            # Resample from 8kHz to 24kHz (OpenAI expects 24kHz for PCM16)
-                            pcm_24k = audioop.ratecv(pcm_data, 2, 1, 8000, 24000, None)[0]
-
-                            # Encode to base64
-                            pcm_b64 = base64.b64encode(pcm_24k).decode('utf-8')
-
-                            # Send to OpenAI
-                            audio_append = {
-                                "type": "input_audio_buffer.append",
-                                "audio": pcm_b64
-                            }
-                            await openai_ws.send(json.dumps(audio_append))
-
-                        elif data.get('event') == 'stop':
-                            logger.info("Twilio stream stopped")
-                            break
-
-                except Exception as e:
-                    logger.error(f"Error streaming Twilio → OpenAI: {e}")
-
-            async def stream_openai_to_twilio():
-                """Forward audio responses from OpenAI back to Twilio"""
-                try:
-                    response_count = 0
-                    first_response_audio = True
-                    async for message in openai_ws:
-                        response = json.loads(message)
-
-                        # Log all events for debugging
-                        event_type = response.get('type', 'unknown')
-                        if event_type not in ['response.audio.delta', 'input_audio_buffer.speech_started', 'input_audio_buffer.speech_stopped']:
-                            logger.info(f"📥 OpenAI event: {event_type}")
-
-                        # Track speech start/end for latency measurement
-                        if event_type == 'input_audio_buffer.speech_started':
-                            latency_tracker.log_timing("speech_start")
-                        elif event_type == 'input_audio_buffer.speech_stopped':
-                            latency_tracker.log_timing("speech_end")
-                        elif event_type == 'response.created':
-                            latency_tracker.log_timing("response_start")
-
-                        # Handle different event types
-                        if response.get('type') == 'response.audio.delta':
-                            response_count += 1
-
-                            # Track first audio response
-                            if first_response_audio:
-                                latency_tracker.log_timing("response_first_audio")
-                                first_response_audio = False
-
-                            if response_count % 10 == 0:
-                                logger.info(f"📥 Received {response_count} audio responses from OpenAI")
-                            # OpenAI is sending PCM16 24kHz audio data
-                            import audioop
-
-                            audio_payload = response.get('delta', '')
-                            if not audio_payload:
-                                continue
-
-                            # Decode base64 PCM16
-                            pcm_24k = base64.b64decode(audio_payload)
-
-                            # Resample from 24kHz to 8kHz
-                            pcm_8k = audioop.ratecv(pcm_24k, 2, 1, 24000, 8000, None)[0]
-
-                            # Convert PCM16 to µ-law
-                            mulaw_data = audioop.lin2ulaw(pcm_8k, 2)
-
-                            # Encode to base64
-                            mulaw_b64 = base64.b64encode(mulaw_data).decode('utf-8')
-
-                            # Send to Twilio
-                            media_message = {
-                                "event": "media",
-                                "streamSid": stream_sid,
-                                "media": {
-                                    "payload": mulaw_b64
-                                }
-                            }
-                            await twilio_ws.send_json(media_message)
-
-                        elif response.get('type') == 'response.audio_transcript.done':
-                            # Log what the AI said
-                            transcript = response.get('transcript', '')
-                            logger.info(f"🤖 AI said: {transcript}")
-                            # Reset for next response
-                            first_response_audio = True
-
-                        elif response.get('type') == 'conversation.item.input_audio_transcription.completed':
-                            # Log what the user said
-                            transcript = response.get('transcript', '')
-                            logger.info(f"👤 User said: {transcript}")
-
-                        elif response.get('type') == 'error':
-                            error = response.get('error', {})
-                            logger.error(f"OpenAI Realtime API error: {error}")
-
-                except Exception as e:
-                    logger.error(f"Error streaming OpenAI → Twilio: {e}")
-
-            # Run both directions simultaneously
-            await asyncio.gather(
-                stream_twilio_to_openai(),
-                stream_openai_to_twilio()
+            logger.info(
+                f"⏱️  [LATENCY SUMMARY] Responses: {len(self.response_times)} | "
+                f"Avg: {avg:.0f}ms | Min: {min(self.response_times):.0f}ms | Max: {max(self.response_times):.0f}ms"
             )
 
-            # Print latency summary at end of call
-            latency_tracker.summary()
 
-    except Exception as e:
-        logger.error(f"Realtime API error: {e}")
-        latency_tracker.summary()
-        raise
+# ---------------------------------------------------------------------------
+# ElevenLabs TTS bridge (text deltas -> cloned-voice µ-law -> Twilio)
+# ---------------------------------------------------------------------------
+class ElevenLabsBridge:
+    """Streams text into ElevenLabs Flash v2.5 and forwards µ-law audio to Twilio.
 
-
-async def send_greeting(openai_ws, text: str):
+    One ElevenLabs stream-input websocket is opened per assistant response and
+    torn down on completion or barge-in.
     """
-    Send an initial greeting message that the AI will speak.
 
-    This triggers an immediate response from the AI with the greeting text.
-    """
-    greeting_message = {
-        "type": "conversation.item.create",
-        "item": {
-            "type": "message",
-            "role": "user",
-            "content": [
-                {
-                    "type": "input_text",
-                    "text": f"[SYSTEM: Say this greeting to the user] {text}"
-                }
-            ]
-        }
-    }
-    await openai_ws.send(json.dumps(greeting_message))
+    def __init__(self, twilio_ws: WebSocket, stream_sid: str, tracker: LatencyTracker):
+        from main import config
 
-    # Trigger response generation
-    response_create = {
-        "type": "response.create"
-    }
-    await openai_ws.send(json.dumps(response_create))
-    logger.info("🔊 Sent greeting to Realtime API")
+        self.twilio_ws = twilio_ws
+        self.stream_sid = stream_sid
+        self.tracker = tracker
+        self.voice_id = config.ELEVEN_LABS_VOICE_ID
+        self.api_key = config.ELEVEN_LABS_API_KEY
+
+        self.eleven_ws = None
+        self.forward_task = None
+        self.first_audio_sent = False
+        self.active = False
+        self._lock = asyncio.Lock()
+
+    async def _open(self):
+        uri = (
+            f"wss://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}/stream-input"
+            "?model_id=eleven_flash_v2_5"
+            "&output_format=ulaw_8000"          # Twilio-native µ-law, no conversion
+            "&optimize_streaming_latency=4"
+            "&inactivity_timeout=20"
+        )
+        ws = await websockets.connect(uri)
+        await ws.send(json.dumps({
+            "text": " ",
+            "voice_settings": {
+                "stability": 0.3,
+                "similarity_boost": 0.75,
+                "style": 0.0,
+                "use_speaker_boost": True,
+            },
+            "generation_config": {"chunk_length_schedule": [120, 160, 250, 290]},
+            "xi_api_key": self.api_key,
+        }))
+        return ws
+
+    async def start_response(self):
+        """Begin a fresh assistant turn (tearing down any previous one)."""
+        async with self._lock:
+            await self._stop_locked(send_clear=False)
+            try:
+                self.eleven_ws = await self._open()
+            except Exception as e:
+                logger.error(f"ElevenLabs connect failed: {e}")
+                self.eleven_ws = None
+                return
+            self.first_audio_sent = False
+            self.active = True
+            self.forward_task = asyncio.create_task(self._forward_audio(self.eleven_ws))
+
+    async def push_text(self, text: str):
+        if not self.eleven_ws or not text:
+            return
+        try:
+            await self.eleven_ws.send(json.dumps({"text": text, "try_trigger_generation": True}))
+        except Exception as e:
+            logger.warning(f"ElevenLabs push_text failed: {e}")
+
+    async def finish_response(self):
+        """Flush + end-of-stream; let the forward task drain remaining audio."""
+        if not self.eleven_ws:
+            return
+        try:
+            await self.eleven_ws.send(json.dumps({"text": ""}))
+        except Exception:
+            pass
+
+    async def interrupt(self):
+        """Barge-in: stop ElevenLabs and flush Twilio's playback buffer."""
+        async with self._lock:
+            await self._stop_locked(send_clear=True)
+
+    async def _stop_locked(self, send_clear: bool):
+        self.active = False
+        if self.forward_task and not self.forward_task.done():
+            self.forward_task.cancel()
+            try:
+                await self.forward_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self.forward_task = None
+        if self.eleven_ws:
+            try:
+                await self.eleven_ws.close()
+            except Exception:
+                pass
+        self.eleven_ws = None
+        if send_clear:
+            try:
+                await self.twilio_ws.send_json({"event": "clear", "streamSid": self.stream_sid})
+                logger.info("🔇 Barge-in: cleared Twilio playback buffer")
+            except Exception:
+                pass
+
+    async def _forward_audio(self, ws):
+        try:
+            async for message in ws:
+                data = json.loads(message)
+                if data.get("error"):
+                    logger.error(f"ElevenLabs error: {data['error']}")
+                    break
+                if data.get("audio"):
+                    if not self.first_audio_sent:
+                        self.tracker.log_timing("response_first_audio")
+                        self.first_audio_sent = True
+                    # µ-law already — forward base64 straight to Twilio
+                    await self.twilio_ws.send_json({
+                        "event": "media",
+                        "streamSid": self.stream_sid,
+                        "media": {"payload": data["audio"]},
+                    })
+                if data.get("isFinal"):
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"ElevenLabs forward ended: {e}")
+
+
+# ---------------------------------------------------------------------------
+# OpenAI Realtime session setup
+# ---------------------------------------------------------------------------
+def _realtime_url():
+    from main import config
+    return f"wss://api.openai.com/v1/realtime?model={config.REALTIME_MODEL}"
 
 
 async def send_session_update(openai_ws):
-    """
-    Configure the OpenAI Realtime API session.
-
-    This sets up:
-    - Audio format (µ-law for Twilio compatibility)
-    - Voice Activity Detection (server-side)
-    - System instructions (personality)
-    - Voice settings
-    """
+    """GA session.update: G.711 µ-law in, semantic VAD, TEXT-only out."""
+    from main import config
 
     session_update = {
         "type": "session.update",
         "session": {
-            "modalities": ["text", "audio"],
-            "instructions": """You are Synthetic Jason, an AI version of artist Jason Huff.
-You're enthusiastic, a bit unhinged, and love discussing creative projects and ideas.
-Keep responses conversational and under 20 words - be snappy and energetic.
-You already introduced yourself, so don't do it again.""",
-
-            "voice": "shimmer",  # Options: alloy (neutral), echo (deep), shimmer (energetic)
-
-            "input_audio_format": "pcm16",  # Twilio sends µ-law but we'll convert
-            "output_audio_format": "pcm16",  # We'll convert back to µ-law
-
-            "input_audio_transcription": {
-                "model": "whisper-1"
+            "type": "realtime",
+            "output_modalities": ["text"],            # text-out → ElevenLabs renders voice
+            "instructions": SYSTEM_INSTRUCTIONS,
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcmu"},  # G.711 µ-law passthrough (Twilio)
+                    "turn_detection": {"type": "semantic_vad"},
+                    "transcription": {"model": config.OPENAI_TRANSCRIBE_MODEL},
+                }
             },
-
-            "turn_detection": {
-                "type": "server_vad",  # Server-side Voice Activity Detection
-                "threshold": 0.5,
-                "prefix_padding_ms": 300,
-                "silence_duration_ms": 500  # Respond after 500ms silence
-            },
-
-            "temperature": 0.8,  # Reduced from 0.9 for more consistent response times
-            "max_response_output_tokens": 100  # Reduced from 150 to keep responses snappy
-        }
+        },
     }
-
     await openai_ws.send(json.dumps(session_update))
-    logger.info("✅ Sent Realtime API session configuration")
+    logger.info("✅ Sent Realtime API session configuration (text-out + semantic_vad)")
+
+
+async def prime_assistant_greeting(openai_ws, text: str):
+    """Record the greeting in the model's context so it knows it already greeted."""
+    await openai_ws.send(json.dumps({
+        "type": "conversation.item.create",
+        "item": {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        },
+    }))
+
+
+# ---------------------------------------------------------------------------
+# Main call handler
+# ---------------------------------------------------------------------------
+async def handle_realtime_api_call(twilio_ws: WebSocket, stream_sid: str, openai_api_key: str,
+                                   greeting: str = DEFAULT_GREETING):
+    """Bridge a Twilio media stream to OpenAI Realtime (text) + ElevenLabs (voice)."""
+    tracker = LatencyTracker()
+    tracker.log_timing("call_start")
+
+    try:
+        async with websockets.connect(
+            _realtime_url(),
+            additional_headers={
+                "Authorization": f"Bearer {openai_api_key}",
+                "OpenAI-Beta": "realtime=v1",
+            },
+        ) as openai_ws:
+            logger.info("🚀 Connected to OpenAI Realtime API")
+
+            await send_session_update(openai_ws)
+
+            bridge = ElevenLabsBridge(twilio_ws, stream_sid, tracker)
+
+            # Speak the greeting immediately in the cloned voice (exact wording),
+            # and prime the model's context so it won't greet again.
+            await bridge.start_response()
+            await bridge.push_text(greeting)
+            await bridge.finish_response()
+            await prime_assistant_greeting(openai_ws, greeting)
+            logger.info("🔊 Greeting streaming to caller in cloned voice")
+
+            # ---- Twilio -> OpenAI (raw µ-law passthrough) ----
+            async def twilio_to_openai():
+                chunk_count = 0
+                try:
+                    async for message in twilio_ws.iter_text():
+                        data = json.loads(message)
+                        event = data.get("event")
+                        if event == "media":
+                            chunk_count += 1
+                            if chunk_count == 1:
+                                tracker.log_timing("first_audio")
+                            await openai_ws.send(json.dumps({
+                                "type": "input_audio_buffer.append",
+                                "audio": data["media"]["payload"],   # base64 µ-law, no transcoding
+                            }))
+                        elif event == "stop":
+                            logger.info("Twilio stream stopped")
+                            break
+                except Exception as e:
+                    logger.error(f"Twilio → OpenAI error: {e}")
+
+            # ---- OpenAI -> ElevenLabs -> Twilio ----
+            async def openai_to_caller():
+                try:
+                    async for message in openai_ws:
+                        response = json.loads(message)
+                        etype = response.get("type", "")
+
+                        if etype == "input_audio_buffer.speech_started":
+                            tracker.log_timing("speech_start")
+                            if bridge.active:
+                                # Caller barged in: stop talking and cancel the reply.
+                                await bridge.interrupt()
+                                try:
+                                    await openai_ws.send(json.dumps({"type": "response.cancel"}))
+                                except Exception:
+                                    pass
+
+                        elif etype == "input_audio_buffer.speech_stopped":
+                            tracker.log_timing("speech_end")
+
+                        elif etype == "response.created":
+                            tracker.log_timing("response_start")
+                            await bridge.start_response()
+
+                        # GA: response.output_text.delta ; legacy beta: response.text.delta
+                        elif etype in ("response.output_text.delta", "response.text.delta"):
+                            await bridge.push_text(response.get("delta", ""))
+
+                        elif etype == "response.done":
+                            await bridge.finish_response()
+
+                        elif etype == "conversation.item.input_audio_transcription.completed":
+                            logger.info(f"👤 User said: {response.get('transcript', '')}")
+
+                        elif etype in ("response.output_text.done", "response.text.done"):
+                            logger.info(f"🤖 AI said: {response.get('text', '')}")
+
+                        elif etype == "error":
+                            logger.error(f"OpenAI Realtime error: {response.get('error', {})}")
+
+                        elif etype not in ("response.output_audio.delta", "response.audio.delta"):
+                            logger.debug(f"📥 OpenAI event: {etype}")
+                except Exception as e:
+                    logger.error(f"OpenAI → caller error: {e}")
+
+            await asyncio.gather(twilio_to_openai(), openai_to_caller())
+            await bridge.interrupt()
+            tracker.summary()
+
+    except Exception as e:
+        logger.error(f"Realtime API error: {e}")
+        import traceback
+        logger.error(traceback.format_exc())
+        tracker.summary()
+        raise

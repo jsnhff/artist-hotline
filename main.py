@@ -54,10 +54,12 @@ class Config:
 
     # Feature Flags
     USE_REALTIME_API: bool = os.getenv("USE_REALTIME_API", "false").lower() == "true"
-    
-    # Feature Flags
     USE_STREAMING: bool = os.getenv("USE_STREAMING", "false").lower() == "true"
     USE_COQUI_TEST: bool = os.getenv("USE_COQUI_TEST", "false").lower() == "true"
+
+    # Realtime API (hybrid: OpenAI Realtime brain/ears + ElevenLabs cloned voice)
+    REALTIME_MODEL: str = os.getenv("REALTIME_MODEL", "gpt-realtime")
+    OPENAI_TRANSCRIBE_MODEL: str = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 
 config = Config()
 
@@ -816,6 +818,10 @@ async def get_ai_response(user_input: str, caller_context: str = "") -> str:
 
 @app.api_route("/voice", methods=["GET", "POST"])
 async def handle_call(request: Request):
+    # Route to OpenAI Realtime hybrid (ChatGPT-style turn-taking + cloned voice)
+    if config.USE_REALTIME_API:
+        logger.info("⚡ Using OpenAI Realtime hybrid (text-out) + ElevenLabs cloned voice")
+        return await realtime_voice_handler(request)
     # Route to Coqui test system if enabled
     if config.USE_COQUI_TEST:
         logger.info("🧪 Using Coqui TTS test system")
@@ -2025,6 +2031,7 @@ async def realtime_websocket_stream(websocket: WebSocket):
         from realtime_api_handler import handle_realtime_api_call
 
         stream_sid = None
+        greeting = None
 
         # Wait for stream start
         async for message in websocket.iter_text():
@@ -2032,6 +2039,9 @@ async def realtime_websocket_stream(websocket: WebSocket):
 
             if data.get('event') == 'start':
                 stream_sid = data['start']['streamSid']
+                # Personalized greeting passed from the TwiML handler as a <Parameter>
+                custom_params = data['start'].get('customParameters', {}) or {}
+                greeting = custom_params.get('greeting')
                 logger.info(f"🚀 Realtime API stream started - Stream: {stream_sid}")
                 break
 
@@ -2039,8 +2049,11 @@ async def realtime_websocket_stream(websocket: WebSocket):
             logger.error("No stream ID received")
             return
 
-        # Handle the call with Realtime API
-        await handle_realtime_api_call(websocket, stream_sid, config.OPENAI_API_KEY)
+        # Handle the call with Realtime API (greeting=None → handler default)
+        if greeting:
+            await handle_realtime_api_call(websocket, stream_sid, config.OPENAI_API_KEY, greeting=greeting)
+        else:
+            await handle_realtime_api_call(websocket, stream_sid, config.OPENAI_API_KEY)
 
     except WebSocketDisconnect:
         logger.info("Realtime API WebSocket disconnected")
@@ -2058,17 +2071,37 @@ async def realtime_voice_handler(request: Request):
     This is activated when USE_REALTIME_API=true
     """
     try:
+        from realtime_api_handler import build_personal_greeting
+        from caller_memory import get_caller_info, update_caller
+
+        form_data = await request.form()
+        from_number = form_data.get('From', 'unknown')
+
+        # Build the personalized greeting from PRE-call state, then record the call.
+        is_returning = get_caller_info(from_number) is not None if from_number != 'unknown' else False
+        greeting = build_personal_greeting(from_number)
+        try:
+            await send_sms_notification(from_number, is_returning, [])
+        except Exception as sms_error:
+            logger.warning(f"SMS notification failed: {sms_error}")
+        if from_number != 'unknown':
+            try:
+                update_caller(from_number)
+            except Exception as mem_error:
+                logger.warning(f"Caller memory update failed: {mem_error}")
+
         response = VoiceResponse()
 
         # Auto-detect Railway domain
         host = request.headers.get("host", "artist-hotline-production.up.railway.app")
         ws_url = f"wss://{host}/realtime-stream"
 
-        logger.info(f"📞 Realtime API call - connecting to {ws_url}")
+        logger.info(f"📞 Realtime call from {from_number} (returning={is_returning}) → {ws_url}")
 
-        # Connect to Realtime API WebSocket
+        # Connect to Realtime API WebSocket, passing the greeting as a custom parameter
         connect = Connect()
         stream = Stream(url=ws_url)
+        stream.parameter(name="greeting", value=greeting)
         connect.append(stream)
         response.append(connect)
 
